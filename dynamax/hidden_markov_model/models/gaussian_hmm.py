@@ -164,8 +164,13 @@ class GaussianHMMEmissions(HMMEmissions):
                 niw_posterior = niw_posterior_update(niw_prior, (stats['sum_x'], stats['sum_xxT'], stats['sum_w']))
                 return niw_posterior.mode()
 
+            def _enforce_psd(sigma, jitter=1e-4):
+                sigma_sym = (sigma + sigma.T) / 2
+                return sigma_sym + jitter * jnp.eye(sigma_sym.shape[-1])
+
             emission_stats = pytree_sum(batch_stats, axis=0)
             covs, means = vmap(_single_m_step)(emission_stats)
+            covs = vmap(_enforce_psd)(covs)
             params = params._replace(means=means, covs=covs)
 
         elif props.covs.trainable and not props.means.trainable:

@@ -167,6 +167,10 @@ class LinearRegressionHMMEmissions(HMMEmissions):
             sum_xyT = stats['sum_xyT']
             sum_yyT = stats['sum_yyT']
 
+            def _enforce_psd(sigma, jitter=1e-4):
+                sigma_sym = (sigma + sigma.T) / 2
+                return sigma_sym + jitter * jnp.eye(sigma_sym.shape[-1])
+
             # Make block matrices for stacking features (x) and bias (1)
             sum_x1x1T = jnp.block(
                 [[sum_xxT,                   jnp.expand_dims(sum_x, 1)],
@@ -175,9 +179,14 @@ class LinearRegressionHMMEmissions(HMMEmissions):
             sum_x1yT = jnp.vstack([sum_xyT, sum_y])
 
             # Solve for the optimal A, b, and Sigma
-            Ab = jnp.linalg.solve(sum_x1x1T, sum_x1yT).T
-            Sigma = 1 / sum_w * (sum_yyT - Ab @ sum_x1yT)
-            Sigma = 0.5 * (Sigma + Sigma.T)                 # for numerical stability
+            sum_w_safe = jnp.maximum(sum_w, 1e-8)
+            penalty = (1e-4 * sum_w_safe) + 1e-6
+            reg_matrix = sum_x1x1T + penalty * jnp.eye(sum_x1x1T.shape[0])
+
+            Ab = jnp.linalg.solve(reg_matrix, sum_x1yT).T
+            Sigma = 1 / sum_w_safe * (sum_yyT - Ab @ sum_x1yT)
+
+            Sigma = _enforce_psd(Sigma)
             return Ab[:, :-1], Ab[:, -1], Sigma
 
         emission_stats = pytree_sum(batch_stats, axis=0)
