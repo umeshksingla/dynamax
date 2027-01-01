@@ -1,0 +1,68 @@
+from typing import NamedTuple, Optional, Tuple, Union
+import jax.random as jr
+from jaxtyping import Array, Float
+import optax
+
+from dynamax.hidden_markov_model.models.abstractions import HMM, HMMParameterSet, HMMPropertySet
+from dynamax.hidden_markov_model.models.gaussian_hmm import DiagonalGaussianHMMEmissions, ParamsDiagonalGaussianHMMEmissions
+from dynamax.hidden_markov_model.models.inputdriven_linreg_hmm import InputDrivenHMMTransitions, InputDrivenHMMInitialState, ParamsInputDrivenHMMTransitions, ParamsInputDrivenHMMInitialState
+from dynamax.types import Scalar
+
+
+class ParamsInputDrivenDiagonalGaussianHMM(NamedTuple):
+    """Parameters for an input-driven Gaussian HMM with diagonal emission covariances."""
+    initial: ParamsInputDrivenHMMInitialState
+    transitions: ParamsInputDrivenHMMTransitions
+    emissions: ParamsDiagonalGaussianHMMEmissions
+
+
+class InputDrivenDiagonalGaussianHMM(HMM):
+    """InputDrivenGaussianHMM, but each state's emission covariance is diagonal."""
+
+    def __init__(self,
+                 num_states: int,
+                 input_dim: int,
+                 emission_dim: int,
+                 m_step_optimizer: optax.GradientTransformation = optax.adam(1e-2),
+                 m_step_num_iters: int = 50,
+                 emission_prior_mean: Union[Scalar, Float[Array, " emission_dim"]] = 0.0,
+                 emission_prior_mean_concentration: Union[Scalar, Float[Array, " emission_dim"]] = 1e-4,
+                 emission_prior_concentration: Scalar = 0.1,
+                 emission_prior_scale: Scalar = 0.1
+                 ):
+        self.emission_dim = emission_dim
+        self.input_dim = input_dim
+        initial_component = InputDrivenHMMInitialState(num_states, input_dim,
+                                                       m_step_optimizer=m_step_optimizer,
+                                                       m_step_num_iters=m_step_num_iters)
+        transition_component = InputDrivenHMMTransitions(num_states, input_dim,
+                                                         m_step_optimizer=m_step_optimizer,
+                                                         m_step_num_iters=m_step_num_iters)
+        emission_component = DiagonalGaussianHMMEmissions(num_states, emission_dim,
+                                                          emission_prior_mean=emission_prior_mean,
+                                                          emission_prior_mean_concentration=emission_prior_mean_concentration,
+                                                          emission_prior_concentration=emission_prior_concentration,
+                                                          emission_prior_scale=emission_prior_scale)
+        super().__init__(num_states, initial_component, transition_component, emission_component)
+
+    @property
+    def inputs_shape(self):
+        return (self.input_dim,)
+
+    def initialize(self,
+                   key: Array = jr.PRNGKey(0),
+                   method: str = "prior",
+                   initial_probs: Optional[Float[Array, " num_states"]] = None,
+                   emission_means: Optional[Float[Array, "num_states emission_dim"]] = None,
+                   emission_scale_diags: Optional[Float[Array, "num_states emission_dim"]] = None,
+                   emissions: Optional[Float[Array, "num_timesteps emission_dim"]] = None
+                   ) -> Tuple[HMMParameterSet, HMMPropertySet]:
+        key1, key2, key3 = jr.split(key, 3)
+        params, props = dict(), dict()
+        params["initial"], props["initial"] = self.initial_component.initialize(key1, method=method, initial_probs=initial_probs)
+        params["transitions"], props["transitions"] = self.transition_component.initialize(key2, method=method)
+        params["emissions"], props["emissions"] = self.emission_component.initialize(key3, method=method,
+                                                                                     emission_means=emission_means,
+                                                                                     emission_scale_diags=emission_scale_diags,
+                                                                                     emissions=emissions)
+        return ParamsInputDrivenDiagonalGaussianHMM(**params), ParamsInputDrivenDiagonalGaussianHMM(**props)
