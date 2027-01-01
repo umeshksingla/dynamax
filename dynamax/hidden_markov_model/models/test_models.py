@@ -410,3 +410,38 @@ def test_hmm_input_dependent_initial_distribution():
     posterior = hmm.filter(params, jnp.zeros((3, 1)), inputs=inputs)
     expected = hmm.initial_distribution(params, inputs[0]).probs_parameter()
     assert jnp.allclose(posterior.predicted_probs[0], expected)
+
+
+def _gaussian_hmm_data(num_timesteps):
+    hmm = models.GaussianHMM(num_states=3, emission_dim=2)
+    true_params, _ = hmm.initialize(jr.PRNGKey(0))
+    _, emissions = hmm.sample(true_params, jr.PRNGKey(1), num_timesteps=num_timesteps)
+    params, props = hmm.initialize(jr.PRNGKey(2))
+    return hmm, params, props, emissions
+
+
+def test_fit_em_early_stopping_returns_best_params():
+    """With tol, fit_em stops before num_iters and returns the parameters with the highest log probability."""
+    hmm, params, props, emissions = _gaussian_hmm_data(500)
+    fitted, lps = hmm.fit_em(params, props, emissions, num_iters=1000, verbose=False, tol=1e-4)
+    assert len(lps) < 1000
+    fitted_lp = hmm.marginal_log_prob(fitted, emissions) + hmm.log_prior(fitted)
+    assert jnp.allclose(fitted_lp, jnp.max(lps), rtol=1e-4)
+
+
+def test_fit_em_early_stopping_takes_the_same_steps():
+    """Until it stops, fit_em with tol takes the same EM steps as without it."""
+    hmm, params, props, emissions = _gaussian_hmm_data(200)
+    _, lps_full = hmm.fit_em(params, props, emissions, num_iters=20, verbose=False)
+    _, lps_tol = hmm.fit_em(params, props, emissions, num_iters=20, verbose=False, tol=-float("inf"))
+    assert lps_tol.shape == lps_full.shape
+    assert jnp.allclose(lps_full, lps_tol, rtol=1e-5)
+
+
+def test_fit_em_early_stopping_on_nonfinite_log_prob():
+    """With tol, fit_em stops at the first non-finite log probability and returns the last finite parameters."""
+    hmm, params, props, _ = _gaussian_hmm_data(50)
+    emissions = jnp.full((50, 2), jnp.nan)
+    fitted, lps = hmm.fit_em(params, props, emissions, num_iters=20, verbose=False, tol=1e-4)
+    assert lps.shape == (1,) and not jnp.isfinite(lps[0])
+    assert all(jnp.array_equal(a, b) for a, b in zip(tree_leaves(fitted), tree_leaves(params)))

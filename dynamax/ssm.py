@@ -3,6 +3,7 @@ Base classes for state space models (SSMs).
 """
 import jax.numpy as jnp
 import jax.random as jr
+import math
 import optax
 
 from abc import ABC
@@ -365,6 +366,8 @@ class SSM(ABC):
         num_iters: int=50,
         verbose: bool=True,
         print_every: int=1,
+        tol: Optional[float]=None,
+        patience: int=5,
     ) -> Tuple[ParameterSet, Float[Array, " num_iters"]]:
         r"""Compute parameter MLE/ MAP estimate using Expectation-Maximization (EM).
 
@@ -387,9 +390,18 @@ class SSM(ABC):
                 ``fit_em`` inside ``jit`` or ``vmap``.
             print_every: number of EM iterations between progress bar updates. Ignored when
                 ``verbose=False``.
+            tol: if given, stop early once the log probability per time step has not risen by
+                more than ``tol`` over ``patience`` iterations, or has become non-finite, and
+                return the parameters with the highest log probability seen. If ``None``, run
+                all ``num_iters`` iterations and return the final parameters. Early stopping
+                runs one iteration at a time on the host, so it cannot be used inside ``jit``
+                or ``vmap``.
+            patience: number of iterations without a rise of more than ``tol`` before stopping.
+                Ignored when ``tol`` is ``None``.
 
         Returns:
-            tuple of new parameters and log likelihoods over the course of EM iterations.
+            tuple of new parameters and log likelihoods over the course of EM iterations. Each
+            log likelihood is for the parameters going into that iteration's M-step.
 
         """
 
@@ -416,6 +428,39 @@ class SSM(ABC):
         # The scan carries (params, m_step_state), so their structure, shapes and dtypes must
         # not change between iterations; initialize() produces parameters that match the M-step.
         carry = (params, self.initialize_m_step_state(params, props))
+
+        if tol is not None:
+            if not isinstance(patience, Integral) or patience < 1:
+                raise ValueError(f"patience must be a positive integer, got {patience!r}")
+            if verbose and (not isinstance(print_every, Integral) or print_every < 1):
+                raise ValueError(f"print_every must be a positive integer, got {print_every!r}")
+            num_frames = batch_emissions.shape[0] * batch_emissions.shape[1]
+            log_probs = []
+            best_lp, best_params = -math.inf, params   # highest log probability per frame so far
+            ref_lp, since_ref = -math.inf, 0           # last rise of more than tol, for stopping
+            pbar = progress_bar(range(num_iters)) if verbose else None
+            if pbar is not None:
+                pbar.update(0)
+            for it in range(num_iters):
+                new_carry, lp = run_em(carry, 1)
+                log_probs.append(lp[0])
+                if pbar is not None and ((it + 1) % print_every == 0 or it + 1 == num_iters):
+                    pbar.update(it + 1)
+                # lp is the log probability of carry[0], the parameters going into this M-step
+                lp_per_frame = float(lp[0]) / num_frames
+                if not math.isfinite(lp_per_frame):
+                    break
+                if lp_per_frame > best_lp:
+                    best_lp, best_params = lp_per_frame, carry[0]
+                if lp_per_frame > ref_lp + tol:
+                    ref_lp, since_ref = lp_per_frame, 0
+                else:
+                    since_ref += 1
+                    if since_ref >= patience:
+                        break
+                carry = new_carry
+            return best_params, jnp.stack(log_probs)
+
         if not verbose:
             (params, _), log_probs = run_em(carry, num_iters)
             return params, log_probs
