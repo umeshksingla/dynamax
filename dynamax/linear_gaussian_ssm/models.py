@@ -18,7 +18,8 @@ from dynamax.ssm import SSM
 from dynamax.linear_gaussian_ssm.inference import lgssm_joint_sample, lgssm_filter, lgssm_smoother, lgssm_posterior_sample
 from dynamax.linear_gaussian_ssm.inference import ParamsLGSSM, ParamsLGSSMInitial, ParamsLGSSMDynamics, ParamsLGSSMEmissions
 from dynamax.linear_gaussian_ssm.inference import PosteriorGSSMFiltered, PosteriorGSSMSmoothed
-from dynamax.parameters import ParameterProperties
+from dynamax.linear_gaussian_ssm.inference import _predict, preprocess_params_and_inputs
+from dynamax.parameters import ParameterProperties, ensure_all_or_none_trainable
 from dynamax.types import PRNGKeyT, Scalar
 from dynamax.utils.bijectors import RealToPSDBijector
 from dynamax.utils.distributions import MatrixNormalInverseWishart as MNIW
@@ -328,13 +329,14 @@ class LinearGaussianSSM(SSM):
                           Float[Array, "num_forecast_timesteps state_dim state_dim"],
                           Float[Array, "num_forecast_timesteps emission_dim"],
                           Float[Array, "num_forecast_timesteps emission_dim emission_dim"]]:
-        """Compute the marginal filtering distribution for each time step.
+        """Compute the marginal forecast distribution for each time step.
         
         Args:
             params: model parameters.
             emissions: sequence of observations.
             num_forecast_timesteps: number of timesteps to forecast
             inputs: optional sequence of inputs.
+            forecast_inputs: optional future inputs, beginning with the first forecast timestep.
 
         Returns:
             forecast state means
@@ -346,10 +348,14 @@ class LinearGaussianSSM(SSM):
         filtered_post = lgssm_filter(params, emissions, inputs)
 
         # Forecast into the future from the last timestep
+        params, forecast_inputs = preprocess_params_and_inputs(
+            params, num_forecast_timesteps, forecast_inputs)
+        forecast_mean, forecast_cov = _predict(
+            filtered_post.filtered_means[-1], filtered_post.filtered_covariances[-1],
+            params.dynamics.weights, params.dynamics.input_weights, params.dynamics.bias,
+            params.dynamics.cov, forecast_inputs[0])
         forecast_params = ParamsLGSSM(
-            initial=ParamsLGSSMInitial(
-                mean=filtered_post.filtered_means[-1],
-                cov=filtered_post.filtered_covariances[-1]),
+            initial=ParamsLGSSMInitial(mean=forecast_mean, cov=forecast_cov),
             dynamics=params.dynamics,
             emissions=ParamsLGSSMEmissions(
                 weights=params.emissions.weights,
@@ -359,8 +365,6 @@ class LinearGaussianSSM(SSM):
             )
 
         dummy_emissions = jnp.zeros((num_forecast_timesteps, self.emission_dim))
-        forecast_inputs = forecast_inputs if forecast_inputs is not None else \
-            jnp.zeros((num_forecast_timesteps, 0))
         forecast_states = lgssm_filter(forecast_params, dummy_emissions, forecast_inputs)
 
         # Forecast future emissions
@@ -411,7 +415,7 @@ class LinearGaussianSSM(SSM):
 
         # Append bias to the inputs
         inputs = jnp.concatenate((inputs, jnp.ones((num_timesteps, 1))), axis=1)
-        up = inputs[:-1]
+        up = inputs[1:]
         u = inputs
         y = emissions
 
@@ -421,7 +425,7 @@ class LinearGaussianSSM(SSM):
         init_stats = (Ex0, Ex0x0T, 1)
 
         # expected sufficient statistics for the dynamics tfd.Distribution
-        # let zp[t] = [x[t], u[t]] for t = 0...T-2
+        # let zp[t] = [x[t], u[t+1]] for t = 0...T-2
         # let xn[t] = x[t+1]          for t = 0...T-2
         sum_zpzpT = jnp.block([[Exp.T @ Exp, Exp.T @ up], [up.T @ Exp, up.T @ up]])
         sum_zpzpT = sum_zpzpT.at[:self.state_dim, :self.state_dim].add(Vxp.sum(0))
@@ -459,51 +463,48 @@ class LinearGaussianSSM(SSM):
                -> Tuple[ParamsLGSSM, Any]:
         """Perform the M-step of the EM algorithm.
 
-        Note: This function currently ignores any `trainable` constraints specified
-        in the `props` argument.
-        
         Args:
             params: model parameters.
             props: parameter properties.
             batch_stats: expected sufficient statistics.
             m_step_state: state for the M-step.
-        
+
         Returns:
             updated model parameters and updated M-step state.
         """
+        if ensure_all_or_none_trainable(props, what="parameters"):
+            def fit_linear_regression(ExxT, ExyT, EyyT, N):
+                """
+                Solve a linear regression given sufficient statistics
+                """
+                W = psd_solve(ExxT, ExyT).T
+                Sigma = (EyyT - W @ ExyT - ExyT.T @ W.T + W @ ExxT @ W.T) / N
+                return W, Sigma
 
-        def fit_linear_regression(ExxT, ExyT, EyyT, N):
-            """
-            Solve a linear regression given sufficient statistics
-            """
-            W = psd_solve(ExxT, ExyT).T
-            Sigma = (EyyT - W @ ExyT - ExyT.T @ W.T + W @ ExxT @ W.T) / N
-            return W, Sigma
+            # Sum the statistics across all batches
+            stats = tree_map(partial(jnp.sum, axis=0), batch_stats)
+            init_stats, dynamics_stats, emission_stats = stats
 
-        # Sum the statistics across all batches
-        stats = tree_map(partial(jnp.sum, axis=0), batch_stats)
-        init_stats, dynamics_stats, emission_stats = stats
+            # Perform MLE estimation jointly
+            sum_x0, sum_x0x0T, N = init_stats
+            S = (sum_x0x0T - jnp.outer(sum_x0, sum_x0)) / N
+            m = sum_x0 / N
 
-        # Perform MLE estimation jointly
-        sum_x0, sum_x0x0T, N = init_stats
-        S = (sum_x0x0T - jnp.outer(sum_x0, sum_x0)) / N
-        m = sum_x0 / N
+            FB, Q = fit_linear_regression(*dynamics_stats)
+            F = FB[:, :self.state_dim]
+            B, b = (FB[:, self.state_dim:-1], FB[:, -1]) if self.has_dynamics_bias \
+                else (FB[:, self.state_dim:], None)
 
-        FB, Q = fit_linear_regression(*dynamics_stats)
-        F = FB[:, :self.state_dim]
-        B, b = (FB[:, self.state_dim:-1], FB[:, -1]) if self.has_dynamics_bias \
-            else (FB[:, self.state_dim:], None)
+            HD, R = fit_linear_regression(*emission_stats)
+            H = HD[:, :self.state_dim]
+            D, d = (HD[:, self.state_dim:-1], HD[:, -1]) if self.has_emissions_bias \
+                else (HD[:, self.state_dim:], None)
 
-        HD, R = fit_linear_regression(*emission_stats)
-        H = HD[:, :self.state_dim]
-        D, d = (HD[:, self.state_dim:-1], HD[:, -1]) if self.has_emissions_bias \
-            else (HD[:, self.state_dim:], None)
-
-        params = ParamsLGSSM(
-            initial=ParamsLGSSMInitial(mean=m, cov=S),
-            dynamics=ParamsLGSSMDynamics(weights=F, bias=b, input_weights=B, cov=Q),
-            emissions=ParamsLGSSMEmissions(weights=H, bias=d, input_weights=D, cov=R)
-        )
+            params = ParamsLGSSM(
+                initial=ParamsLGSSMInitial(mean=m, cov=S),
+                dynamics=ParamsLGSSMDynamics(weights=F, bias=b, input_weights=B, cov=Q),
+                emissions=ParamsLGSSMEmissions(weights=H, bias=d, input_weights=D, cov=R)
+            )
         return params, m_step_state
 
 
@@ -603,9 +604,6 @@ class LinearGaussianConjugateSSM(LinearGaussianSSM):
                batch_stats: SuffStatsLGSSM,
                m_step_state: Any):
         """Perform the M-step of the EM algorithm.
-        
-        Note: This function currently ignores any `trainable` constraints specified
-        in the `props` argument.
 
         Args:
             params: model parameters.
@@ -616,31 +614,32 @@ class LinearGaussianConjugateSSM(LinearGaussianSSM):
         Returns:
             updated model parameters and updated M-step state.
         """
-        # Sum the statistics across all batches
-        stats = tree_map(partial(jnp.sum, axis=0), batch_stats)
-        init_stats, dynamics_stats, emission_stats = stats
+        if ensure_all_or_none_trainable(props, what="parameters"):
+            # Sum the statistics across all batches
+            stats = tree_map(partial(jnp.sum, axis=0), batch_stats)
+            init_stats, dynamics_stats, emission_stats = stats
 
-        # Perform MAP estimation jointly
-        initial_posterior = niw_posterior_update(self.initial_prior, init_stats)
-        S, m = initial_posterior.mode()
+            # Perform MAP estimation jointly
+            initial_posterior = niw_posterior_update(self.initial_prior, init_stats)
+            S, m = initial_posterior.mode()
 
-        dynamics_posterior = mniw_posterior_update(self.dynamics_prior, dynamics_stats)
-        Q, FB = dynamics_posterior.mode()
-        F = FB[:, :self.state_dim]
-        B, b = (FB[:, self.state_dim:-1], FB[:, -1]) if self.has_dynamics_bias \
-            else (FB[:, self.state_dim:], jnp.zeros(self.state_dim))
+            dynamics_posterior = mniw_posterior_update(self.dynamics_prior, dynamics_stats)
+            Q, FB = dynamics_posterior.mode()
+            F = FB[:, :self.state_dim]
+            B, b = (FB[:, self.state_dim:-1], FB[:, -1]) if self.has_dynamics_bias \
+                else (FB[:, self.state_dim:], None)
 
-        emission_posterior = mniw_posterior_update(self.emission_prior, emission_stats)
-        R, HD = emission_posterior.mode()
-        H = HD[:, :self.state_dim]
-        D, d = (HD[:, self.state_dim:-1], HD[:, -1]) if self.has_emissions_bias \
-            else (HD[:, self.state_dim:], jnp.zeros(self.emission_dim))
+            emission_posterior = mniw_posterior_update(self.emission_prior, emission_stats)
+            R, HD = emission_posterior.mode()
+            H = HD[:, :self.state_dim]
+            D, d = (HD[:, self.state_dim:-1], HD[:, -1]) if self.has_emissions_bias \
+                else (HD[:, self.state_dim:], None)
 
-        params = ParamsLGSSM(
-            initial=ParamsLGSSMInitial(mean=m, cov=S),
-            dynamics=ParamsLGSSMDynamics(weights=F, bias=b, input_weights=B, cov=Q),
-            emissions=ParamsLGSSMEmissions(weights=H, bias=d, input_weights=D, cov=R)
-        )
+            params = ParamsLGSSM(
+                initial=ParamsLGSSMInitial(mean=m, cov=S),
+                dynamics=ParamsLGSSMDynamics(weights=F, bias=b, input_weights=B, cov=Q),
+                emissions=ParamsLGSSMEmissions(weights=H, bias=d, input_weights=D, cov=R)
+            )
         return params, m_step_state
 
     def fit_blocked_gibbs(self,
@@ -675,12 +674,12 @@ class LinearGaussianConjugateSSM(LinearGaussianSSM):
             inputs_joint = jnp.concatenate((inputs, jnp.ones((num_timesteps, 1))), axis=1)
             # Let xn[t] = x[t+1]          for t = 0...T-2
             x, xp, xn = states, states[:-1], states[1:]
-            u, up = inputs_joint, inputs_joint[:-1]
+            u, up = inputs_joint, inputs_joint[1:]
 
             init_stats = (x[0], jnp.outer(x[0], x[0]), 1)
 
             # Quantities for the dynamics distribution
-            # Let zp[t] = [x[t], u[t]] for t = 0...T-2
+            # Let zp[t] = [x[t], u[t+1]] for t = 0...T-2
             sum_zpzpT = jnp.block([[xp.T @ xp, xp.T @ up], [up.T @ xp, up.T @ up]])
             sum_zpxnT = jnp.block([[xp.T @ xn], [up.T @ xn]])
             sum_xnxnT = xn.T @ xn

@@ -183,11 +183,11 @@ def _predict(prior_mean: Float[Array, "state_dim"],
         p(x_{t+1}) = N(x_{t+1} | mu_pred, Sigma_pred)
         where
             mu_pred = gaussian_expec(f, m, P)
-                    \approx \int f(x_t, u) N(x_t | m, P) dx_t
-            Sigma_pred = gaussian_crosscov(f(x_t, u_t), f(x_t, u_t); m, P) + Q
-                       \approx \int (f(x_t, u) - mu_pred)(f(x_t, u) - mu_pred)^T N(x_t | m, P)dx_t + Q
-            cross_pred = gaussian_crosscov(x_t, f(x_t, u_t); m, P)
-                       \approx \int (x_t - m)(f(x_t, u_t) - mu_pred)^T N(x_t | m, P)dx_t
+                    \approx \int f(x_t, u_{t+1}) N(x_t | m, P) dx_t
+            Sigma_pred = gaussian_crosscov(f(x_t, u_{t+1}), f(x_t, u_{t+1}); m, P) + Q
+                       \approx \int (f(x_t, u_{t+1}) - mu_pred)(f(x_t, u_{t+1}) - mu_pred)^T N(x_t | m, P)dx_t + Q
+            cross_pred = gaussian_crosscov(x_t, f(x_t, u_{t+1}); m, P)
+                       \approx \int (x_t - m)(f(x_t, u_{t+1}) - mu_pred)^T N(x_t | m, P)dx_t
 
     Args:
         prior_mean (state_dim,): prior mean.
@@ -232,7 +232,7 @@ def _condition_on(prior_mean: Float[Array, "state_dim"],
        Gaussian approximation.
 
        p(x_t | y_t, u_t, y_{1:t-1}, u_{1:t-1})
-         propto p(x_t | y_{1:t-1}, u_{1:t-1}) p(y_t | x_t, u_t)
+         propto p(x_t | y_{1:t-1}, u_{1:t}) p(y_t | x_t, u_t)
          \approx N(x_t | m, P) ArbitraryDist(y_t | emission_mean(x_t, u_t), emission_cov(x_t, u_t))
          \approx N(x_t | mu_cond, Sigma_cond)
      
@@ -305,6 +305,7 @@ def conditional_moments_gaussian_filter(model_params: ParamsGGSSM,
 
     """
     num_timesteps = len(emissions)
+    assert model_params.dynamics_covariance.ndim != 3 or model_params.dynamics_covariance.shape[0] == num_timesteps
 
     # Process dynamics function and conditional emission moments to take in control inputs
     f = model_params.dynamics_function
@@ -323,8 +324,7 @@ def conditional_moments_gaussian_filter(model_params: ParamsGGSSM,
         """One step of the CMGF"""
         ll, pred_mean, pred_cov = carry
 
-        # Get parameters and inputs for time index t
-        Q = _get_params(model_params.dynamics_covariance, 2, t)
+        # Get the input and observation at time t
         u = inputs[t]
         y = emissions[t]
 
@@ -334,7 +334,9 @@ def conditional_moments_gaussian_filter(model_params: ParamsGGSSM,
         ll += log_likelihood
 
         # Predict the next state
-        pred_mean, pred_cov, _ = _predict(filtered_mean, filtered_cov, f, Q, u, g_ev, g_cov)
+        t_next = jnp.minimum(t + 1, num_timesteps - 1)
+        Q = _get_params(model_params.dynamics_covariance, 2, t_next)
+        pred_mean, pred_cov, _ = _predict(filtered_mean, filtered_cov, f, Q, inputs[t_next], g_ev, g_cov)
 
         return (ll, pred_mean, pred_cov), (filtered_mean, filtered_cov)
 
@@ -366,6 +368,7 @@ def conditional_moments_gaussian_smoother(model_params: ParamsGGSSM,
 
     """
     num_timesteps = len(emissions)
+    assert model_params.dynamics_covariance.ndim != 3 or model_params.dynamics_covariance.shape[0] == num_timesteps
 
     # Get filtered posterior
     if filtered_posterior is None:
@@ -386,9 +389,9 @@ def conditional_moments_gaussian_smoother(model_params: ParamsGGSSM,
         smoothed_mean_next, smoothed_cov_next = carry
         t, filtered_mean, filtered_cov = args
 
-        # Get parameters and inputs for time index t
-        Q = _get_params(model_params.dynamics_covariance, 2, t)
-        u = inputs[t]
+        # Get parameters and inputs for time index t + 1
+        Q = _get_params(model_params.dynamics_covariance, 2, t + 1)
+        u = inputs[t + 1]
 
         # Prediction step
         pred_mean, pred_cov, pred_cross = _predict(filtered_mean, filtered_cov, f, Q, u, g_ev, g_cov)

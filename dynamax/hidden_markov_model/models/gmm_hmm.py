@@ -9,7 +9,7 @@ import tensorflow_probability.substrates.jax.distributions as tfd
 from jax import vmap
 from jax.scipy.special import logsumexp
 from jaxtyping import Float, Array
-from dynamax.parameters import ParameterProperties
+from dynamax.parameters import ParameterProperties, ensure_all_or_none_trainable
 from dynamax.utils.distributions import NormalInverseGamma
 from dynamax.utils.distributions import NormalInverseWishart
 from dynamax.utils.distributions import nig_posterior_update
@@ -20,6 +20,7 @@ from dynamax.hidden_markov_model.models.initial import StandardHMMInitialState, 
 from dynamax.hidden_markov_model.models.transitions import StandardHMMTransitions, ParamsStandardHMMTransitions
 from dynamax.utils.bijectors import RealToPSDBijector
 from dynamax.utils.utils import pytree_sum
+from dynamax.utils.cluster import kmeans
 from dynamax.types import IntScalar, Scalar
 
 
@@ -114,12 +115,11 @@ class GaussianMixtureHMMEmissions(HMMEmissions):
         """
         if method.lower() == "kmeans":
             assert emissions is not None, "Need emissions to initialize the model with K-Means!"
-            from sklearn.cluster import KMeans
-            key, subkey = jr.split(key)  # Create a random seed for SKLearn.
-            sklearn_key = jr.randint(subkey, shape=(), minval=0, maxval=2147483647)  # Max int32 value.
-            km = KMeans(self.num_states, random_state=int(sklearn_key)).fit(emissions.reshape(-1, self.emission_dim))
             _emission_weights = jnp.ones((self.num_states, self.num_components)) / self.num_components
-            _emission_means = jnp.tile(jnp.array(km.cluster_centers_)[:, None, :], (1, self.num_components, 1))
+            _emission_means = jnp.tile(
+                kmeans(emissions.reshape(-1, self.emission_dim), self.num_states, key).centroids[:, None, :],
+                (1, self.num_components, 1),
+            )
             _emission_covs = jnp.tile(jnp.eye(self.emission_dim), (self.num_states, self.num_components, 1, 1))
 
         elif method.lower() == "prior":
@@ -208,29 +208,26 @@ class GaussianMixtureHMMEmissions(HMMEmissions):
             m_step_state: Any
     ) -> Tuple[ParamsGaussianMixtureHMMEmissions, Any]:
         """Perform the M-step of the EM algorithm."""
-        assert props.weights.trainable, "GaussianMixtureHMM.fit_em() does not support fitting a subset of parameters"
-        assert props.means.trainable, "GaussianMixtureHMM.fit_em() does not support fitting a subset of parameters"
-        assert props.covs.trainable, "GaussianMixtureHMM.fit_em() does not support fitting a subset of parameters"
+        if ensure_all_or_none_trainable(props):
+            niw_prior = NormalInverseWishart(self.emission_prior_mean,
+                                             self.emission_prior_mean_concentration,
+                                             self.emission_prior_df,
+                                             self.emission_prior_scale)
 
-        niw_prior = NormalInverseWishart(self.emission_prior_mean,
-                                         self.emission_prior_mean_concentration,
-                                         self.emission_prior_df,
-                                         self.emission_prior_scale)
+            def _single_m_step(Sx, SxxT, N):
+                """Update the parameters for one discrete state"""
+                # Update the component probabilities (i.e. weights)
+                nu_post = self.emission_weights_concentration + N
+                weights = tfd.Dirichlet(nu_post).mode()
 
-        def _single_m_step(Sx, SxxT, N):
-            """Update the parameters for one discrete state"""
-            # Update the component probabilities (i.e. weights)
-            nu_post = self.emission_weights_concentration + N
-            weights = tfd.Dirichlet(nu_post).mode()
+                # Update the mean and covariance for each component
+                covs, means = vmap(lambda stats: niw_posterior_update(niw_prior, stats).mode())((Sx, SxxT, N))
+                return weights, means, covs
 
-            # Update the mean and covariance for each component
-            covs, means = vmap(lambda stats: niw_posterior_update(niw_prior, stats).mode())((Sx, SxxT, N))
-            return weights, means, covs
-
-        emission_stats = pytree_sum(batch_stats, axis=0)
-        weights, means, covs = vmap(_single_m_step)(
-            emission_stats['Sx'], emission_stats['SxxT'], emission_stats['N'])
-        params = params._replace(weights=weights, means=means, covs=covs)
+            emission_stats = pytree_sum(batch_stats, axis=0)
+            weights, means, covs = vmap(_single_m_step)(
+                emission_stats['Sx'], emission_stats['SxxT'], emission_stats['N'])
+            params = params._replace(weights=weights, means=means, covs=covs)
         return params, m_step_state
 
 
@@ -360,10 +357,10 @@ class DiagonalGaussianMixtureHMMEmissions(HMMEmissions):
 
         self.emission_weights_concentration = \
             emission_weights_concentration * jnp.ones(num_components)
-        self.emission_prior_mean = emission_prior_mean
-        self.emission_prior_mean_concentration = emission_prior_mean_concentration
-        self.emission_prior_shape = emission_prior_shape
-        self.emission_prior_scale = emission_prior_scale
+        self.emission_prior_mean = jnp.asarray(emission_prior_mean, dtype=float)
+        self.emission_prior_mean_concentration = jnp.asarray(emission_prior_mean_concentration, dtype=float)
+        self.emission_prior_shape = jnp.asarray(emission_prior_shape, dtype=float)
+        self.emission_prior_scale = jnp.asarray(emission_prior_scale, dtype=float)
 
     @property
     def emission_shape(self) -> Tuple[int]:
@@ -394,12 +391,11 @@ class DiagonalGaussianMixtureHMMEmissions(HMMEmissions):
         """
         if method.lower() == "kmeans":
             assert emissions is not None, "Need emissions to initialize the model with K-Means!"
-            from sklearn.cluster import KMeans
-            key, subkey = jr.split(key)  # Create a random seed for SKLearn.
-            sklearn_key = jr.randint(subkey, shape=(), minval=0, maxval=2147483647)  # Max int32 value.
-            km = KMeans(self.num_states, random_state=int(sklearn_key)).fit(emissions.reshape(-1, self.emission_dim))
             _emission_weights = jnp.ones((self.num_states, self.num_components)) / self.num_components
-            _emission_means = jnp.tile(jnp.array(km.cluster_centers_)[:, None, :], (1, self.num_components, 1))
+            _emission_means = jnp.tile(
+                kmeans(emissions.reshape(-1, self.emission_dim), self.num_states, key).centroids[:, None, :],
+                (1, self.num_components, 1),
+            )
             _emission_scale_diags = jnp.ones((self.num_states, self.num_components, self.emission_dim))
 
         elif method.lower() == "prior":
@@ -491,32 +487,29 @@ class DiagonalGaussianMixtureHMMEmissions(HMMEmissions):
                m_step_state: None
     ) -> Tuple[ParamsDiagonalGaussianMixtureHMMEmissions, None]:
         """Perform the M-step of the EM algorithm."""
-        assert props.weights.trainable, "GaussianMixtureDiagHMM.fit_em() does not support fitting a subset of parameters"
-        assert props.means.trainable, "GaussianMixtureDiagHMM.fit_em() does not support fitting a subset of parameters"
-        assert props.scale_diags.trainable, "GaussianMixtureDiagHMM.fit_em() does not support fitting a subset of parameters"
+        if ensure_all_or_none_trainable(props):
+            nig_prior = NormalInverseGamma(
+                self.emission_prior_mean, self.emission_prior_mean_concentration,
+                self.emission_prior_shape, self.emission_prior_scale)
 
-        nig_prior = NormalInverseGamma(
-            self.emission_prior_mean, self.emission_prior_mean_concentration,
-            self.emission_prior_shape, self.emission_prior_scale)
+            def _single_m_step(Sx, Sxsq, N):
+                """Update the parameters for one discrete state"""
+                # Update the component probabilities (i.e. weights)
+                nu_post = self.emission_weights_concentration + N
+                mixture_weights = tfd.Dirichlet(nu_post).mode()
 
-        def _single_m_step(Sx, Sxsq, N):
-            """Update the parameters for one discrete state"""
-            # Update the component probabilities (i.e. weights)
-            nu_post = self.emission_weights_concentration + N
-            mixture_weights = tfd.Dirichlet(nu_post).mode()
+                # Update the mean and variances for each component
+                var_diags, means = vmap(lambda stats: nig_posterior_update(nig_prior, stats).mode())((Sx, Sxsq, N))
+                scale_diags = jnp.sqrt(var_diags)
+                return mixture_weights, means, scale_diags
 
-            # Update the mean and variances for each component
-            var_diags, means = vmap(lambda stats: nig_posterior_update(nig_prior, stats).mode())((Sx, Sxsq, N))
-            scale_diags = jnp.sqrt(var_diags)
-            return mixture_weights, means, scale_diags
-
-        # Compute mixture weights, diagonal factors of covariance matrices and means
-        # for each state in parallel. Note that the first dimension of all sufficient
-        # statistics is equal to number of states of HMM.
-        emission_stats = pytree_sum(batch_stats, axis=0)
-        weights, means, scale_diags = vmap(_single_m_step)(
-            emission_stats['Sx'], emission_stats['Sxsq'], emission_stats['N'])
-        params = params._replace(weights=weights, means=means, scale_diags=scale_diags)
+            # Compute mixture weights, diagonal factors of covariance matrices and means
+            # for each state in parallel. Note that the first dimension of all sufficient
+            # statistics is equal to number of states of HMM.
+            emission_stats = pytree_sum(batch_stats, axis=0)
+            weights, means, scale_diags = vmap(_single_m_step)(
+                emission_stats['Sx'], emission_stats['Sxsq'], emission_stats['N'])
+            params = params._replace(weights=weights, means=means, scale_diags=scale_diags)
         return params, m_step_state
 
 

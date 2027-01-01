@@ -8,7 +8,7 @@ import tensorflow_probability.substrates.jax.distributions as tfd
 from jaxtyping import Float, Array
 import optax
 
-from dynamax.parameters import ParameterProperties
+from dynamax.parameters import ParameterProperties, ensure_all_or_none_trainable
 from dynamax.hidden_markov_model.inference import HMMPosterior
 from dynamax.hidden_markov_model.models.abstractions import HMM, HMMEmissions, HMMParameterSet, HMMPropertySet
 from dynamax.hidden_markov_model.models.initial import StandardHMMInitialState, ParamsStandardHMMInitialState
@@ -21,6 +21,7 @@ from dynamax.utils.distributions import nig_posterior_update
 from dynamax.utils.distributions import niw_posterior_update
 from dynamax.utils.bijectors import RealToPSDBijector
 from dynamax.utils.utils import pytree_sum
+from dynamax.utils.cluster import kmeans
 
 
 class ParamsGaussianHMMEmissions(NamedTuple):
@@ -97,12 +98,7 @@ class GaussianHMMEmissions(HMMEmissions):
         """
         if method.lower() == "kmeans":
             assert emissions is not None, "Need emissions to initialize the model with K-Means!"
-            from sklearn.cluster import KMeans
-            key, subkey = jr.split(key)  # Create a random seed for SKLearn.
-            sklearn_key = jr.randint(subkey, shape=(), minval=0, maxval=2147483647)  # Max int32 value.
-            km = KMeans(self.num_states, random_state=int(sklearn_key)).fit(emissions.reshape(-1, self.emission_dim))
-
-            _emission_means = jnp.array(km.cluster_centers_)
+            _emission_means = kmeans(emissions.reshape(-1, self.emission_dim), self.num_states, key).centroids
             _emission_covs = jnp.tile(jnp.eye(self.emission_dim)[None, :, :], (self.num_states, 1, 1))
 
         elif method.lower() == "prior":
@@ -152,7 +148,7 @@ class GaussianHMMEmissions(HMMEmissions):
             m_step_state: Any
         ) -> Tuple[ParamsGaussianHMMEmissions, Any]:
         """Perform the M-step of the EM algorithm."""
-        if props.covs.trainable and props.means.trainable:
+        if ensure_all_or_none_trainable(props):
             niw_prior = NormalInverseWishart(loc=self.emission_prior_mean,
                                             mean_concentration=self.emission_prior_conc,
                                             df=self.emission_prior_df,
@@ -172,12 +168,6 @@ class GaussianHMMEmissions(HMMEmissions):
             covs, means = vmap(_single_m_step)(emission_stats)
             covs = vmap(_enforce_psd)(covs)
             params = params._replace(means=means, covs=covs)
-
-        elif props.covs.trainable and not props.means.trainable:
-            raise NotImplementedError("GaussianHMM.fit_em() does not yet support fixed means and trainable covariance")
-
-        elif not props.covs.trainable and props.means.trainable:
-            raise NotImplementedError("GaussianHMM.fit_em() does not yet support fixed covariance and trainable means")
 
         return params, m_step_state
 
@@ -244,11 +234,7 @@ class DiagonalGaussianHMMEmissions(HMMEmissions):
 
         if method.lower() == "kmeans":
             assert emissions is not None, "Need emissions to initialize the model with K-Means!"
-            from sklearn.cluster import KMeans
-            key, subkey = jr.split(key)  # Create a random seed for SKLearn.
-            sklearn_key = jr.randint(subkey, shape=(), minval=0, maxval=2147483647)  # Max int32 value.
-            km = KMeans(self.num_states, random_state=int(sklearn_key)).fit(emissions.reshape(-1, self.emission_dim))
-            _emission_means = jnp.array(km.cluster_centers_)
+            _emission_means = kmeans(emissions.reshape(-1, self.emission_dim), self.num_states, key).centroids
             _emission_scale_diags = jnp.ones((self.num_states, self.emission_dim))
 
         elif method.lower() == "prior":
@@ -297,21 +283,22 @@ class DiagonalGaussianHMMEmissions(HMMEmissions):
 
     def m_step(self, params, props, batch_stats, m_step_state):
         """Perform the M-step of the EM algorithm."""
-        nig_prior = NormalInverseGamma(loc=self.emission_prior_mean,
-                                       mean_concentration=self.emission_prior_mean_conc,
-                                       concentration=self.emission_prior_conc,
-                                       scale=self.emission_prior_scale)
+        if ensure_all_or_none_trainable(props):
+            nig_prior = NormalInverseGamma(loc=self.emission_prior_mean,
+                                           mean_concentration=self.emission_prior_mean_conc,
+                                           concentration=self.emission_prior_conc,
+                                           scale=self.emission_prior_scale)
 
-        def _single_m_step(stats):
-            """Perform the M-step for a single state."""
-            # Find the posterior parameters of the NIG distribution
-            posterior = nig_posterior_update(nig_prior, (stats['sum_x'], stats['sum_xsq'], stats['sum_w']))
-            return posterior.mode()
+            def _single_m_step(stats):
+                """Perform the M-step for a single state."""
+                # Find the posterior parameters of the NIG distribution
+                posterior = nig_posterior_update(nig_prior, (stats['sum_x'], stats['sum_xsq'], stats['sum_w']))
+                return posterior.mode()
 
-        emission_stats = pytree_sum(batch_stats, axis=0)
-        vars, means = vmap(_single_m_step)(emission_stats)
-        scale_diags = jnp.sqrt(vars)
-        params = params._replace(means=means, scale_diags=scale_diags)
+            emission_stats = pytree_sum(batch_stats, axis=0)
+            vars, means = vmap(_single_m_step)(emission_stats)
+            scale_diags = jnp.sqrt(vars)
+            params = params._replace(means=means, scale_diags=scale_diags)
         return params, m_step_state
 
 
@@ -388,11 +375,7 @@ class SphericalGaussianHMMEmissions(HMMEmissions):
         """
         if method.lower() == "kmeans":
             assert emissions is not None, "Need emissions to initialize the model with K-Means!"
-            from sklearn.cluster import KMeans
-            key, subkey = jr.split(key)  # Create a random seed for SKLearn.
-            sklearn_key = jr.randint(subkey, shape=(), minval=0, maxval=2147483647)  # Max int32 value.
-            km = KMeans(self.num_states, random_state=int(sklearn_key)).fit(emissions.reshape(-1, self.emission_dim))
-            _emission_means = jnp.array(km.cluster_centers_)
+            _emission_means = kmeans(emissions.reshape(-1, self.emission_dim), self.num_states, key).centroids
             _emission_scales = jnp.ones((self.num_states,))
 
         elif method.lower() == "prior":
@@ -503,11 +486,7 @@ class SharedCovarianceGaussianHMMEmissions(HMMEmissions):
         """
         if method.lower() == "kmeans":
             assert emissions is not None, "Need emissions to initialize the model with K-Means!"
-            from sklearn.cluster import KMeans
-            key, subkey = jr.split(key)  # Create a random seed for SKLearn.
-            sklearn_key = jr.randint(subkey, shape=(), minval=0, maxval=2147483647)  # Max int32 value.
-            km = KMeans(self.num_states, random_state=int(sklearn_key)).fit(emissions.reshape(-1, self.emission_dim))
-            _emission_means = jnp.array(km.cluster_centers_)
+            _emission_means = kmeans(emissions.reshape(-1, self.emission_dim), self.num_states, key).centroids
             _emission_cov = jnp.eye(self.emission_dim)
 
         elif method.lower() == "prior":
@@ -587,19 +566,20 @@ class SharedCovarianceGaussianHMMEmissions(HMMEmissions):
             m_step_state: Any
         ) -> Tuple[ParamsSharedCovarianceGaussianHMMEmissions, Any]:
         """Perform the M-step of the EM algorithm."""
-        mu0 = self.emission_prior_mean
-        kappa0 = self.emission_prior_conc
-        Psi0 = self.emission_prior_scale
-        nu0 = self.emission_prior_df
+        if ensure_all_or_none_trainable(props):
+            mu0 = self.emission_prior_mean
+            kappa0 = self.emission_prior_conc
+            Psi0 = self.emission_prior_scale
+            nu0 = self.emission_prior_df
 
-        emission_stats = pytree_sum(batch_stats, axis=0)
-        sum_T = emission_stats['sum_T'] + nu0 + self.num_states + self.emission_dim + 1
-        sum_w = emission_stats['sum_w'] + kappa0
-        sum_x = emission_stats['sum_x'] + kappa0 * mu0
-        sum_xxT = emission_stats['sum_xxT'] + Psi0 + kappa0 * jnp.outer(mu0, mu0)
-        means = jnp.einsum('ki,k->ki', sum_x, 1/sum_w)
-        cov = (sum_xxT - jnp.einsum('ki,kj,k->ij', sum_x, sum_x, 1/sum_w)) / sum_T
-        params = params._replace(means=means, cov=cov)
+            emission_stats = pytree_sum(batch_stats, axis=0)
+            sum_T = emission_stats['sum_T'] + nu0 + self.num_states + self.emission_dim + 1
+            sum_w = emission_stats['sum_w'] + kappa0
+            sum_x = emission_stats['sum_x'] + kappa0 * mu0
+            sum_xxT = emission_stats['sum_xxT'] + Psi0 + kappa0 * jnp.outer(mu0, mu0)
+            means = jnp.einsum('ki,k->ki', sum_x, 1/sum_w)
+            cov = (sum_xxT - jnp.einsum('ki,kj,k->ij', sum_x, sum_x, 1/sum_w)) / sum_T
+            params = params._replace(means=means, cov=cov)
         return params, m_step_state
 
 
@@ -635,8 +615,8 @@ class LowRankGaussianHMMEmissions(HMMEmissions):
         self.num_states = num_states
         self.emission_dim = emission_dim
         self.emission_rank = emission_rank
-        self.emission_diag_factor_conc = emission_diag_factor_concentration
-        self.emission_diag_factor_rate = emission_diag_factor_rate
+        self.emission_diag_factor_conc = jnp.asarray(emission_diag_factor_concentration, dtype=float)
+        self.emission_diag_factor_rate = jnp.asarray(emission_diag_factor_rate, dtype=float)
 
     def initialize(self, 
                    key: Array = jr.PRNGKey(0),
@@ -668,11 +648,7 @@ class LowRankGaussianHMMEmissions(HMMEmissions):
         """
         if method.lower() == "kmeans":
             assert emissions is not None, "Need emissions to initialize the model with K-Means!"
-            from sklearn.cluster import KMeans
-            key, subkey = jr.split(key)  # Create a random seed for SKLearn.
-            sklearn_key = jr.randint(subkey, shape=(), minval=0, maxval=2147483647)  # Max int32 value.
-            km = KMeans(self.num_states, random_state=int(sklearn_key)).fit(emissions.reshape(-1, self.emission_dim))
-            _emission_means = jnp.array(km.cluster_centers_)
+            _emission_means = kmeans(emissions.reshape(-1, self.emission_dim), self.num_states, key).centroids
             _emission_cov_diag_factors = jnp.ones((self.num_states, self.emission_dim))
             _emission_cov_low_rank_factors = jnp.zeros((self.num_states, self.emission_dim, self.emission_rank))
 
