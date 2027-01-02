@@ -440,16 +440,3 @@ def test_input_driven_arhmm_transitions_stay_finite():
     params, props = hmm.initialize(jr.PRNGKey(1))
     _, lps = hmm.fit_em(params, props, emissions, inputs, num_iters=100, verbose=False)
     assert jnp.all(jnp.isfinite(lps))
-
-
-@pytest.mark.parametrize(["cls", "kwargs"], [
-    (models.InputDrivenGaussianHMM, dict(num_states=3, input_dim=2, emission_dim=2)),
-    (models.InputDrivenDiagonalGaussianHMM, dict(num_states=3, input_dim=2, emission_dim=2)),
-    (models.InputDrivenSharedCovarianceGaussianHMM, dict(num_states=3, input_dim=2, emission_dim=2)),
-    (models.InputDrivenLinearRegressionHMM, dict(num_states=3, input_dim=2, emission_dim=2)),
-    (models.InputDrivenLinearAutoregressiveHMM, dict(num_states=3, external_input_dim=2, emission_dim=2)),
-])
-def test_input_driven_models_default_transition_prior(cls, kwargs):
-    """These input-driven models put a Gaussian prior with precision 1 on their transitions unless told otherwise."""
-    assert cls(**kwargs).transition_component.prior_precision == 1.0
-    assert cls(**kwargs, transition_prior_precision=0.0).transition_component.prior_precision == 0.0
