@@ -44,6 +44,7 @@ class InputDrivenCategoricalRegressionHMM(HMM):
     :param m_step_optimizer: ``optax`` optimizer, like Adam, used for the transition M-step.
     :param m_step_num_iters: number of optimizer steps per M-step.
     :param transition_prior_precision: precision of the Gaussian prior on the transition weights and biases (0 for none).
+    :param initial_prior_precision: precision of the Gaussian prior on the initial-state weights and biases (0 for none).
     """
 
     def __init__(self,
@@ -52,10 +53,11 @@ class InputDrivenCategoricalRegressionHMM(HMM):
                  input_dim: int,
                  m_step_optimizer: optax.GradientTransformation = optax.adam(1e-2),
                  m_step_num_iters: int = 50,
-                 transition_prior_precision: Scalar = 1.0):
+                 transition_prior_precision: Scalar = 1.0,
+                 initial_prior_precision: Scalar = 1.0):
         self.num_classes = num_classes
         self.input_dim = input_dim
-        initial_component = InputDrivenHMMInitialState(num_states, input_dim)
+        initial_component = InputDrivenHMMInitialState(num_states, input_dim, prior_precision=initial_prior_precision)
         transition_component = InputDrivenHMMTransitions(num_states, input_dim, m_step_optimizer=m_step_optimizer, m_step_num_iters=m_step_num_iters,
                                                          prior_precision=transition_prior_precision)
         emission_component = CategoricalRegressionHMMEmissions(num_states, num_classes, input_dim, m_step_optimizer=m_step_optimizer, m_step_num_iters=m_step_num_iters)

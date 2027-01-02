@@ -26,6 +26,7 @@ class InputDrivenDiagonalGaussianHMM(HMM):
                  m_step_optimizer: optax.GradientTransformation = optax.adam(1e-2),
                  m_step_num_iters: int = 50,
                  transition_prior_precision: Scalar = 1.0,
+                 initial_prior_precision: Scalar = 1.0,
                  emission_prior_mean: Union[Scalar, Float[Array, " emission_dim"]] = 0.0,
                  emission_prior_mean_concentration: Union[Scalar, Float[Array, " emission_dim"]] = 1e-4,
                  emission_prior_concentration: Scalar = 0.1,
@@ -35,7 +36,8 @@ class InputDrivenDiagonalGaussianHMM(HMM):
         self.input_dim = input_dim
         initial_component = InputDrivenHMMInitialState(num_states, input_dim,
                                                        m_step_optimizer=m_step_optimizer,
-                                                       m_step_num_iters=m_step_num_iters)
+                                                       m_step_num_iters=m_step_num_iters,
+                                                       prior_precision=initial_prior_precision)
         transition_component = InputDrivenHMMTransitions(num_states, input_dim,
                                                          m_step_optimizer=m_step_optimizer,
                                                          m_step_num_iters=m_step_num_iters,
