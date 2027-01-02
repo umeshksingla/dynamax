@@ -2,6 +2,7 @@
 Linear regression hidden Markov model (HMM) with state-dependent emission weights and
 input-driven initial-state and transition distributions.
 """
+import jax.numpy as jnp
 import jax.random as jr
 import tensorflow_probability.substrates.jax.distributions as tfd
 import optax
@@ -91,6 +92,10 @@ class InputDrivenHMMTransitions(HMMTransitions):
 
     For each previous state j, we use multinomial logistic regression:
         P(z_t = k | z_{t-1} = j, u_t) = softmax(W_j @ u_t + b_j)[k]
+
+    With prior_precision > 0, the weights and biases get a zero-mean Gaussian prior with that
+    precision (an L2 penalty in the M-step). Without it, transitions that the inputs determine
+    exactly push the weights toward infinity.
     """
 
     def __init__(
@@ -98,11 +103,13 @@ class InputDrivenHMMTransitions(HMMTransitions):
             num_states: int,
             input_dim: int,
             m_step_optimizer: optax.GradientTransformation = optax.adam(1e-2),
-            m_step_num_iters: int = 50
+            m_step_num_iters: int = 50,
+            prior_precision: Scalar = 0.0
     ):
         super().__init__(m_step_optimizer=m_step_optimizer, m_step_num_iters=m_step_num_iters)
         self.num_states = num_states
         self.input_dim = input_dim
+        self.prior_precision = prior_precision
 
     def distribution(
             self,
@@ -147,11 +154,13 @@ class InputDrivenHMMTransitions(HMMTransitions):
         return params, props
 
     def log_prior(self, params: ParamsInputDrivenHMMTransitions) -> Scalar:
-        """Return the log-prior probability of the emission parameters.
+        """Return the log-prior probability of the transition parameters (up to a constant).
 
-        Currently, there is no prior so this function returns 0.
+        A zero-mean Gaussian with precision prior_precision on the weights and biases; 0 if there is no prior.
         """
-        return 0.0
+        if self.prior_precision == 0:
+            return 0.0
+        return -0.5 * self.prior_precision * (jnp.sum(params.weights ** 2) + jnp.sum(params.biases ** 2))
 
 
 class InputDrivenLinearRegressionHMM(HMM):
