@@ -92,10 +92,6 @@ class InputDrivenHMMTransitions(HMMTransitions):
 
     For each previous state j, we use multinomial logistic regression:
         P(z_t = k | z_{t-1} = j, u_t) = softmax(W_j @ u_t + b_j)[k]
-
-    With prior_precision > 0, the weights and biases get a zero-mean Gaussian prior with that
-    precision (an L2 penalty in the M-step). Without it, transitions that the inputs determine
-    exactly push the weights toward infinity.
     """
 
     def __init__(
@@ -157,6 +153,9 @@ class InputDrivenHMMTransitions(HMMTransitions):
         """Return the log-prior probability of the transition parameters (up to a constant).
 
         A zero-mean Gaussian with precision prior_precision on the weights and biases; 0 if there is no prior.
+
+        With prior_precision > 0, the weights and biases get a zero-mean Gaussian prior with that precision (an L2 penalty
+        in the M-step). Without a prior, transitions that the inputs can fully determine push the weights toward infinity.
         """
         if self.prior_precision == 0:
             return 0.0
