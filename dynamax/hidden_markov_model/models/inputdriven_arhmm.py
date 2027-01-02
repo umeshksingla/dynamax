@@ -92,13 +92,17 @@ class InputDrivenLinearAutoregressiveHMM(HMM):
                  num_lags: int=1,
                  initial_probs_concentration: Union[Scalar, Float[Array, " num_states"]] = 1.1,
                  m_step_optimizer: optax.GradientTransformation = optax.adam(1e-2),
-                 m_step_num_iters: int = 50):
+                 m_step_num_iters: int = 50,
+                 transition_prior_precision: Scalar = 1.0):
+        # The transitions see the lagged emissions as well as the external inputs, so they can
+        # separate states perfectly; transition_prior_precision keeps their weights finite.
         self.emission_dim = emission_dim
         self.external_input_dim = external_input_dim
         self.num_lags = num_lags
         self.total_input_dim = self.num_lags * self.emission_dim + self.external_input_dim
         initial_component = StandardHMMInitialState(num_states, initial_probs_concentration=initial_probs_concentration)
-        transition_component = InputDrivenHMMTransitions(num_states, self.total_input_dim, m_step_optimizer=m_step_optimizer, m_step_num_iters=m_step_num_iters)
+        transition_component = InputDrivenHMMTransitions(num_states, self.total_input_dim, m_step_optimizer=m_step_optimizer, m_step_num_iters=m_step_num_iters,
+                                                         prior_precision=transition_prior_precision)
         emission_component = InputDrivenLinearAutoregressiveHMMEmissions(num_states, self.total_input_dim, emission_dim, num_lags=num_lags)
         super().__init__(num_states, initial_component, transition_component, emission_component)
 

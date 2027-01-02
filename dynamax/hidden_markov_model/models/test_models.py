@@ -5,8 +5,10 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import pytest
+import numpy as np
 from dynamax.hidden_markov_model.models.abstractions import HMMInitialState
 from dynamax.hidden_markov_model.models.initial import StandardHMMInitialState
+from dynamax.hidden_markov_model.models.inputdriven_linreg_hmm import InputDrivenHMMTransitions
 from tensorflow_probability.substrates.jax import distributions as tfd
 
 from jax import vmap
@@ -410,3 +412,31 @@ def test_hmm_input_dependent_initial_distribution():
     posterior = hmm.filter(params, jnp.zeros((3, 1)), inputs=inputs)
     expected = hmm.initial_distribution(params, inputs[0]).probs_parameter()
     assert jnp.allclose(posterior.predicted_probs[0], expected)
+
+
+def test_input_driven_transitions_prior():
+    """The transitions' log prior is 0 without a prior, else -precision/2 times the squared weights and biases."""
+    params, _ = InputDrivenHMMTransitions(3, 2).initialize(jr.PRNGKey(0))
+    assert InputDrivenHMMTransitions(3, 2).log_prior(params) == 0.0
+    expected = -0.5 * 2.0 * (jnp.sum(params.weights ** 2) + jnp.sum(params.biases ** 2))
+    assert jnp.allclose(InputDrivenHMMTransitions(3, 2, prior_precision=2.0).log_prior(params), expected)
+
+
+def test_input_driven_arhmm_transitions_stay_finite():
+    """When the inputs determine the next state, EM stays finite with the default transition prior.
+
+    Without a prior, the transition weights grow until the M-step returns NaNs (at iteration 63 here).
+    """
+    rng = np.random.default_rng(1)
+    num_batches, num_timesteps, emission_dim, num_states, input_dim = 6, 400, 6, 4, 2
+    x = rng.integers(0, 2, size=(num_batches, num_timesteps))
+    prev_x = np.concatenate([np.zeros((num_batches, 1), int), x[:, :-1]], axis=1)
+    states = 2 * prev_x + x                                  # the last two binary inputs
+    means = rng.normal(scale=1.5, size=(num_states, emission_dim))
+    emissions = jnp.asarray(means[states] + 0.7 * rng.normal(size=states.shape + (emission_dim,)), dtype=jnp.float32)
+
+    hmm = models.InputDrivenLinearAutoregressiveHMM(num_states, input_dim, emission_dim)
+    inputs = jnp.concatenate([vmap(hmm.compute_lagged_inputs)(emissions), jnp.eye(input_dim)[x]], axis=-1)
+    params, props = hmm.initialize(jr.PRNGKey(1))
+    _, lps = hmm.fit_em(params, props, emissions, inputs, num_iters=100, verbose=False)
+    assert jnp.all(jnp.isfinite(lps))
