@@ -25,6 +25,7 @@ class InputDrivenSharedCovarianceGaussianHMM(HMM):
                  emission_dim: int,
                  m_step_optimizer: optax.GradientTransformation = optax.adam(1e-2),
                  m_step_num_iters: int = 50,
+                 transition_prior_precision: Scalar = 1.0,
                  emission_prior_mean: Union[Scalar, Float[Array, " emission_dim"]] = 0.0,
                  emission_prior_concentration: Scalar = 1e-4,
                  emission_prior_scale: Union[Scalar, Float[Array, "emission_dim emission_dim"]] = 1e-4,
@@ -37,7 +38,8 @@ class InputDrivenSharedCovarianceGaussianHMM(HMM):
                                                        m_step_num_iters=m_step_num_iters)
         transition_component = InputDrivenHMMTransitions(num_states, input_dim,
                                                          m_step_optimizer=m_step_optimizer,
-                                                         m_step_num_iters=m_step_num_iters)
+                                                         m_step_num_iters=m_step_num_iters,
+                                                         prior_precision=transition_prior_precision)
         emission_component = SharedCovarianceGaussianHMMEmissions(num_states, emission_dim,
                                                                   emission_prior_mean=emission_prior_mean,
                                                                   emission_prior_concentration=emission_prior_concentration,
