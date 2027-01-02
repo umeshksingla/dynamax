@@ -48,10 +48,12 @@ class InputDrivenHMMInitialState(HMMInitialState):
                  num_states: int,
                  input_dim: int,
                  m_step_optimizer: optax.GradientTransformation = optax.adam(1e-2),
-                 m_step_num_iters: int = 50):
+                 m_step_num_iters: int = 50,
+                 prior_precision: Scalar = 0.0):
         super().__init__(m_step_optimizer=m_step_optimizer, m_step_num_iters=m_step_num_iters)
         self.num_states = num_states
         self.input_dim = input_dim
+        self.prior_precision = prior_precision
 
     def distribution(self, params: ParamsInputDrivenHMMInitialState, inputs=Float[Array, " input_dim"]) -> tfd.Distribution:
         """Return the distribution object of the initial distribution."""
@@ -80,8 +82,16 @@ class InputDrivenHMMInitialState(HMMInitialState):
         return params, props
 
     def log_prior(self, params: ParamsInputDrivenHMMInitialState) -> Scalar:
-        """Compute the log prior of the parameters."""
-        return 0.0
+        """Return the log-prior probability of the initial-state parameters (up to a constant).
+
+        A zero-mean Gaussian with precision prior_precision on the weights and biases; 0 if there is no prior.
+
+        With prior_precision > 0, the weights and biases get a zero-mean Gaussian prior with that precision (an L2 penalty
+        in the M-step). Without a prior, initial states that the inputs can fully determine push the weights toward infinity.
+        """
+        if self.prior_precision == 0:
+            return 0.0
+        return -0.5 * self.prior_precision * (jnp.sum(params.weights ** 2) + jnp.sum(params.biases ** 2))
 
 
 class InputDrivenHMMTransitions(HMMTransitions):
@@ -200,10 +210,11 @@ class InputDrivenLinearRegressionHMM(HMM):
                  emission_dim: int,
                  m_step_optimizer: optax.GradientTransformation = optax.adam(1e-2),
                  m_step_num_iters: int = 50,
-                 transition_prior_precision: Scalar = 1.0):
+                 transition_prior_precision: Scalar = 1.0,
+                 initial_prior_precision: Scalar = 1.0):
         self.emission_dim = emission_dim
         self.input_dim = input_dim
-        initial_component = InputDrivenHMMInitialState(num_states, input_dim)
+        initial_component = InputDrivenHMMInitialState(num_states, input_dim, prior_precision=initial_prior_precision)
         transition_component = InputDrivenHMMTransitions(num_states, input_dim, m_step_optimizer=m_step_optimizer, m_step_num_iters=m_step_num_iters,
                                                          prior_precision=transition_prior_precision)
         emission_component = LinearRegressionHMMEmissions(num_states, input_dim, emission_dim)
